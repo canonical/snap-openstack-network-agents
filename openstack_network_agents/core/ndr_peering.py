@@ -27,9 +27,9 @@ _ADDRESS = "sunbeam-ndr-address"
 _TABLE = "sunbeam_dynamic_routing"
 
 
-def _tool(path: str) -> str:
+def _tool(packaged_path: str) -> str:
     snap = os.environ.get("SNAP")
-    return str(Path(snap) / "usr/sbin" / path) if snap else path
+    return str(Path(snap) / packaged_path) if snap else Path(packaged_path).name
 
 
 @dataclass(frozen=True)
@@ -53,7 +53,7 @@ def _is_access_port(port: dict) -> bool:
 
 def _links() -> dict[str, dict]:
     output = subprocess.check_output(
-        [_tool("ip"), "-j", "-d", "address", "show"], timeout=15
+        [_tool("bin/ip"), "-j", "-d", "address", "show"], timeout=15
     )
     return {link["ifname"]: link for link in json.loads(output)}
 
@@ -257,6 +257,12 @@ class NDRPeering:
                 result[record["name"]] = domain
         return result
 
+    def managed_ports_match(self, attachments: list[Attachment]) -> bool:
+        """Check desired and observed OVS port names independently of IP readiness."""
+        return self._owned_ports().keys() == {
+            item.interface for item in attachments if item.bridge
+        }
+
     def _remove_ports(self, keep: set[str]) -> None:
         for interface, domain in self._owned_ports().items():
             if interface in keep:
@@ -287,7 +293,7 @@ class NDRPeering:
         managed = [item for item in attachments if item.bridge]
         self._remove_ports({item.interface for item in managed})
         if rewrite_firewall:
-            command = [_tool("nft"), "-f", "-"]
+            command = [_tool("usr/sbin/nft"), "-f", "-"]
             subprocess.run(
                 command,
                 input=self.firewall_batch(attachments),
@@ -335,7 +341,7 @@ class NDRPeering:
     @classmethod
     def check_firewall(cls, attachments: list[Attachment]) -> None:
         subprocess.run(
-            [_tool("nft"), "--check", "-f", "-"],
+            [_tool("usr/sbin/nft"), "--check", "-f", "-"],
             input=cls.firewall_batch(attachments),
             text=True,
             check=True,
@@ -346,7 +352,7 @@ class NDRPeering:
     def firewall_fingerprint() -> str | None:
         """Read the complete live ruleset without mutable packet counters."""
         result = subprocess.run(
-            [_tool("nft"), "-s", "-n", "list", "table", "inet", _TABLE],
+            [_tool("usr/sbin/nft"), "-s", "-n", "list", "table", "inet", _TABLE],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             check=False,
