@@ -102,6 +102,8 @@ parts:
       - cargo
       - rustc
     stage-packages:
+      - iproute2
+      - nftables
       - openvswitch-switch
       - neutron-bgp-dragent
     python-requirements:
