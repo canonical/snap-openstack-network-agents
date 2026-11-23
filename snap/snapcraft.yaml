@@ -10,6 +10,7 @@ description: |
       connectivity.
     - NIC discovery: identifies candidate uplink interfaces, filtering out
       virtual devices and bond members.
+    - Optional Neutron Dynamic Routing agents supervised by Pebble.
     - A CLI for manual inspection and one-shot configuration
       (setup-bridge, show-bridge-setup, list-nics).
 
@@ -38,6 +39,9 @@ platforms:
   s390x:
 
 plugs:
+  shared-memory:
+    interface: shared-memory
+    private: true
   network-control:
     interface: network-control
   network:
@@ -45,6 +49,14 @@ plugs:
   ovn-chassis:
     interface: content
     target: $SNAP_DATA/microovn/chassis
+
+slots:
+  openstack-network-agents-logs:
+    interface: content
+    content: logs
+    source:
+      read:
+        - $SNAP_COMMON/ndr-logs
 
 apps:
   openstack-network-agents:
@@ -57,6 +69,18 @@ apps:
       - network-control
       - ovn-chassis
       - firewall-control
+
+  pebble:
+    command: bin/openstack-network-agents start-pebble
+    daemon: simple
+    install-mode: disable
+    restart-condition: on-failure
+    environment:
+      PEBBLE: $SNAP_COMMON/pebble
+    plugs:
+      - network
+      - network-bind
+      - shared-memory
 
 parts:
   snap-version:
@@ -84,12 +108,20 @@ parts:
       - rustc
     stage-packages:
       - openvswitch-switch
+      - neutron-bgp-dragent
     python-requirements:
       - requirements.txt
     override-build: |
       uv export --frozen --no-hashes --format=requirements-txt -o requirements.txt
       craftctl default
       snap-helpers write-hooks
+
+  pebble:
+    plugin: nil
+    stage-snaps:
+      - pebble@latest/stable
+    stage:
+      - bin/pebble
 
 hooks:
   install:
