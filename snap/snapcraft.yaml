@@ -129,6 +129,14 @@ parts:
       craftctl default
       snap-helpers write-hooks
 
+      # Drop symlinks to the host's IEEE registry files.
+      for registry in iab.txt oui.txt; do
+        registry_path="$CRAFT_PART_INSTALL/usr/lib/python3/dist-packages/netaddr/eui/$registry"
+        if [ -L "$registry_path" ]; then
+          unlink "$registry_path" || exit 1
+        fi
+      done
+
   pebble:
     plugin: nil
     stage-snaps:
