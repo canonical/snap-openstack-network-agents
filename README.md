@@ -34,7 +34,7 @@ Juju subordinate charm. All keys live under the `network.*` namespace:
 
 | Key | Default | Description |
 |---|---|---|
-| `network.bridge-mapping` | *(unset)* | Comma-separated `bridge:physnet:interface` triples. This is the **preferred** way to configure mappings. |
+| `network.bridge-mapping` | *(unset)* | Space-separated bridge mappings, typically `bridge:physnet:interface`. |
 | `network.enable-chassis-as-gw` | `true` | Register this chassis as an OVN gateway router. |
 | `network.external-bridge-address` | `0.0.0.0/0` | Static CIDR to assign to the bridge in localnet (single-node) mode. |
 | `network.bridge` | `br-ex` | *(Deprecated)* Single bridge name. Use `network.bridge-mapping` instead. |
@@ -47,6 +47,32 @@ Example:
 ```bash
 sudo snap set openstack-network-agents \
   network.bridge-mapping="br-ex:physnet1:enp6s0"
+```
+
+Use `br-data:physnet1:bond1:existing` to require that the operator-owned
+OVS bridge has `bond1` attached. Separate multiple expected uplinks with
+commas. Use `br-data:physnet1::existing` to require only the bridge. The
+bridge must already exist. The snap leaves its settings and ports in place
+and does not delete an operator-owned bridge when its mapping is removed.
+
+### Removing a legacy provider bridge
+
+Bridges created by older snap releases have no bridge ownership marker.
+After an upgrade, removing their physnet mapping can leave the bridge and
+any remaining ports in OVS. The snap preserves unmarked bridges because
+operator-owned bridges also lack the marker.
+
+If you have confirmed that a bridge was created by the older snap, check
+that it is absent from the current mappings, that its remaining ports are
+no longer needed, and that the host does not use the bridge for addresses
+or routes. Then delete the bridge using the deployment's `ovs-vsctl`
+against the same OVS database. For example, on a host using MicroOVN:
+
+```bash
+sudo microovn.ovs-vsctl get Open_vSwitch . external_ids:ovn-bridge-mappings
+sudo microovn.ovs-vsctl list-ports br-old
+# Run only after verifying that the bridge and its ports are unused.
+sudo microovn.ovs-vsctl del-br br-old
 ```
 
 ## CLI usage
