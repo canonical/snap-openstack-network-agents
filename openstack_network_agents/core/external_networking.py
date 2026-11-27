@@ -346,7 +346,7 @@ def configure_ovn_external_networking(
     interface: str,
     bridge_mapping: str,
     enable_chassis_as_gw: bool,
-    external_bridge_address: str,
+    external_bridge_address: str | None,
     ovs_cli: OVSCli,
 ) -> None:
     """Configure OVN external networking.
@@ -362,6 +362,8 @@ def configure_ovn_external_networking(
     """
     logger.info("Configuring OVN external networking.")
 
+    external_bridge_address = external_bridge_address or IPVANYNETWORK_UNSET
+
     mappings = resolve_bridge_mappings(
         bridge,
         physnet,
@@ -374,6 +376,18 @@ def configure_ovn_external_networking(
         )
         return
     existing_bridges = ovs_cli.list_bridges()
+    adopted_bridges = {
+        mapping.bridge for mapping in mappings if mapping.require_existing_bridge
+    }
+    if missing := adopted_bridges - set(existing_bridges):
+        raise ValueError(
+            f"Expected existing OVS provider bridge(s): {', '.join(sorted(missing))}"
+        )
+    if adopted_bridges and external_bridge_address != IPVANYNETWORK_UNSET:
+        raise ValueError(
+            "An adopted provider bridge cannot be used for local networking."
+        )
+
     current_mappings = detect_current_mappings(
         ovs_cli, bridges=existing_bridges, fail_on_error=True
     )
@@ -397,35 +411,64 @@ def configure_ovn_external_networking(
         )
         return
 
-    for bridge, change in changes["interface_changes"].items():
+    for mapping in mappings:
+        if not mapping.require_existing_bridge:
+            continue
+        _wait_for_interface(mapping.bridge)
+        if mapping.expected_uplinks:
+            attached = ovs_cli.list_bridge_interfaces(mapping.bridge)
+            if missing_uplinks := set(mapping.expected_uplinks).difference(attached):
+                raise ValueError(
+                    f"OVS bridge {mapping.bridge} is missing expected uplink(s): "
+                    f"{', '.join(sorted(missing_uplinks))}"
+                )
+
+    for bridge_name, change in changes["interface_changes"].items():
+        if bridge_name in adopted_bridges:
+            continue
         for iface in change["removed"]:
             # Only remove interfaces that this snap added. Interfaces attached
             # by an operator (e.g. via MAAS/netplan) are not managed by us and
             # must be left untouched (LP: #2150222).
             if not _is_managed_port(ovs_cli, iface):
-                logging.info(
+                logger.info(
                     f"Skipping removal of unmanaged interface {iface} from "
-                    f"bridge {bridge}"
+                    f"bridge {bridge_name}"
                 )
                 continue
-            logging.info(f"Removing interface {iface} from bridge {bridge}")
-            _del_interface_from_bridge(ovs_cli, bridge, iface)
+            logger.info(f"Removing interface {iface} from bridge {bridge_name}")
+            _del_interface_from_bridge(ovs_cli, bridge_name, iface)
             # Adding interfaces is handled later.
 
-    for bridge in changes["removed_bridges"]:
+    for bridge_name in changes["removed_bridges"]:
+        bridge_ids = ovs_cli.list_table("Bridge", bridge_name, ["external_ids"]).get(
+            "external_ids", {}
+        )
+        if bridge_ids.get("microstack-function") != "ext-bridge":
+            logger.info(
+                "Keeping OVS bridge %s without a snap ownership marker", bridge_name
+            )
+            continue
         # Do not tear down a bridge that still carries operator-managed
         # interfaces (e.g. uplinks/VLANs attached via MAAS/netplan). Deleting
         # the bridge would also destroy those, breaking host connectivity
         # (LP: #2150222).
-        unmanaged = _get_unmanaged_interfaces_on_bridge(ovs_cli, bridge)
+        unmanaged = _get_unmanaged_interfaces_on_bridge(ovs_cli, bridge_name)
         if unmanaged:
-            logging.warning(
-                f"Skipping removal of ovs bridge {bridge}; it still has "
+            logger.warning(
+                f"Skipping removal of ovs bridge {bridge_name}; it still has "
                 f"operator-managed interfaces: {', '.join(unmanaged)}"
             )
             continue
-        logging.info(f"Removing ovs bridge {bridge}")
-        ovs_cli.del_bridge(bridge)
+        # list-ports omits the bridge-local port but includes other internal
+        # ports and patch ports, which list_bridge_interfaces filters out.
+        if ovs_cli.vsctl("list-ports", bridge_name, skip_transaction=True).strip():
+            logger.warning(
+                "Keeping OVS bridge %s because it still has ports", bridge_name
+            )
+            continue
+        logger.info(f"Removing ovs bridge {bridge_name}")
+        ovs_cli.del_bridge(bridge_name)
 
     for bridge in changes["added_bridges"]:
         if bridge in existing_bridges:
@@ -436,6 +479,7 @@ def configure_ovn_external_networking(
             bridge,
             "system",
             "protocols=OpenFlow13,OpenFlow15",
+            "external_ids:microstack-function=ext-bridge",
             may_exist=False,
         )
     ovs_cli.set(
@@ -450,7 +494,8 @@ def configure_ovn_external_networking(
     )
 
     for mapping in mappings:
-        _wait_for_interface(mapping.bridge)
+        if not mapping.require_existing_bridge:
+            _wait_for_interface(mapping.bridge)
 
     comment = "openstack-network-agents external network rule"
     if len(mappings) == 1 and external_bridge_address != IPVANYNETWORK_UNSET:
@@ -468,6 +513,8 @@ def configure_ovn_external_networking(
     _delete_iptable_postrouting_rule(comment)
 
     for mapping in mappings:
+        if mapping.require_existing_bridge:
+            continue
         logging.info(f"Resetting external bridge {mapping.bridge} configuration")
         if mapping.interface:
             logging.info(f"Adding {mapping.interface} to {mapping.bridge}")
