@@ -6,17 +6,34 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
+from click.testing import CliRunner
 
+from openstack_network_agents.cli import setup_bridge
+from openstack_network_agents.core.bridge_datapath import (
+    BridgeMapping,
+    OVSCommandError,
+    resolve_ovs_changes,
+)
 from openstack_network_agents.core.external_networking import (
     _get_unmanaged_interfaces_on_bridge,
     _is_managed_port,
     configure_ovn_encap_ip,
     configure_ovn_external_networking,
 )
+from openstack_network_agents.hooks import configure
 from openstack_network_agents.hooks.common import IPVANYNETWORK_UNSET
 
 # Module path for patching
 MODULE_PATH = "openstack_network_agents.core.external_networking"
+
+
+def test_renaming_physnet_keeps_bridge_uplink():
+    changes = resolve_ovs_changes(
+        [BridgeMapping("br-data", "physnet1", "eth0")],
+        [BridgeMapping("br-data", "physnet2", "eth0")],
+    )
+
+    assert changes["interface_changes"] == {}
 
 
 @pytest.fixture
@@ -445,38 +462,77 @@ class TestConfigureOvnExternalNetworking:
             mock_ovs_cli, "br-ex", "eth1"
         )
 
-    def test_bridge_renaming(
+    @pytest.mark.parametrize("entry_point", ["cli", "hook"])
+    @pytest.mark.parametrize(
+        "bridges", [["br-ex"], ["br-ex", "br-data"]], ids=["missing", "existing"]
+    )
+    def test_bridge_remap_preserves_effective_configuration(
         self,
         mock_external_networking_deps,
         mock_ovs_cli,
+        caplog,
+        bridges,
+        entry_point,
+        tmp_path,
     ):
-        """Test that mappings are updated when bridges are renamed."""
-        # Setup
+        """A conflicting bridge name must leave the live datapath alone."""
         mocks = mock_external_networking_deps
         mocks["get_machine_id"].return_value = "test-machine-id"
+        mock_ovs_cli.list_bridges.return_value = bridges
+        mock_ovs_cli.get_bridge_physnet_map.return_value = {"br-ex": "physnet1"}
+        mock_ovs_cli.list_bridge_interfaces.return_value = ["eth0", "bond0"]
+        mocks["is_managed_port"].side_effect = lambda _ovs, port: port == "eth0"
 
-        # Simulate existing state: br-ex-old exists for physnet1
-        mock_ovs_cli.list_bridges.return_value = ["br-ex-old"]
-        mock_ovs_cli.get_bridge_physnet_map.return_value = {"br-ex-old": "physnet1"}
-        mock_ovs_cli.list_bridge_interfaces.return_value = ["eth0"]
+        config = {
+            "network.bridge": "br-ex",
+            "network.physnet": "physnet1",
+            "network.interface": "",
+            "network.bridge-mapping": "br-data:physnet1:eth1 br-new:physnet2",
+            "network.enable-chassis-as-gw": False,
+            "network.external-bridge-address": IPVANYNETWORK_UNSET,
+            "network.ip-address": "",
+        }
+        snap = MagicMock()
+        if entry_point == "cli":
+            with (
+                patch.object(setup_bridge, "is_connected", return_value=True),
+                patch.object(
+                    setup_bridge, "config_get", return_value=config.__getitem__
+                ),
+                patch.object(setup_bridge, "ovs_switch_socket"),
+                patch.object(setup_bridge, "OVSCli", return_value=mock_ovs_cli),
+            ):
+                result = CliRunner().invoke(setup_bridge.setup_bridge, obj=snap)
+            assert result.exit_code == 1
+            diagnostic = result.output
+        else:
+            snap.paths.common = tmp_path
+            snap.paths.data = tmp_path
+            snap.paths.snap = tmp_path / "2"
+            snap.config.get_options.return_value.as_dict.return_value = config
+            snap.config.get_options.return_value.get.return_value = None
+            with (
+                patch.object(configure, "setup_logging"),
+                patch.object(configure, "update_default_config"),
+                patch.object(configure, "is_connected", return_value=True),
+                patch.object(configure, "config_get", return_value=config.__getitem__),
+                patch.object(configure, "ovs_switch_socket"),
+                patch.object(configure, "OVSCli", return_value=mock_ovs_cli),
+            ):
+                configure.hook(snap)
+            diagnostic = caplog.text
 
-        # Execute - configure br-ex for physnet1 (rename)
-        configure_ovn_external_networking(
-            bridge="br-ex",
-            physnet="physnet1",
-            interface="eth0",
-            bridge_mapping="",
-            enable_chassis_as_gw=True,
-            external_bridge_address=IPVANYNETWORK_UNSET,
-            ovs_cli=mock_ovs_cli,
-        )
-
-        # Verify the renamed mappings are used for bridge configuration
-        # The refactored code uses renamed bridges from mappings
-        mocks["wait_for_interface"].assert_called_once_with("br-ex-old")
-        mocks["ensure_single_nic_on_bridge"].assert_called_once_with(
-            mock_ovs_cli, "br-ex-old", "eth0"
-        )
+        mocks["del_interface_from_bridge"].assert_not_called()
+        mocks["ensure_single_nic_on_bridge"].assert_not_called()
+        mocks["del_external_nics_from_bridge"].assert_not_called()
+        mocks["ensure_link_up"].assert_not_called()
+        mocks["delete_iptable_postrouting_rule"].assert_not_called()
+        mocks["disable_chassis_as_gateway"].assert_not_called()
+        mock_ovs_cli.add_bridge.assert_not_called()
+        mock_ovs_cli.del_bridge.assert_not_called()
+        mock_ovs_cli.set.assert_not_called()
+        assert "physnet1 (br-ex -> br-data)" in diagnostic
+        assert "No provider changes were applied" in diagnostic
 
     def test_multiple_mappings(
         self,
@@ -851,6 +907,37 @@ class TestConfigureOvnExternalNetworking:
         mocks["del_external_nics_from_bridge"].assert_called_once_with(
             mock_ovs_cli, "br-ex"
         )
+
+    @pytest.mark.parametrize(
+        "read_method",
+        ["list_bridges", "get_bridge_physnet_map", "list_bridge_interfaces"],
+    )
+    def test_cannot_apply_when_existing_ovs_state_is_unavailable(
+        self, mock_ovs_cli, read_method
+    ):
+        """A failed read must never be treated as an empty configuration."""
+        mock_ovs_cli.list_bridges.return_value = ["br-ex"]
+        mock_ovs_cli.get_bridge_physnet_map.return_value = {"br-ex": "physnet1"}
+        getattr(mock_ovs_cli, read_method).side_effect = OVSCommandError(
+            "Cannot read OVS state"
+        )
+
+        with pytest.raises(OVSCommandError, match="Cannot read OVS state"):
+            configure_ovn_external_networking(
+                bridge="br-data",
+                physnet="physnet1",
+                interface="eth1",
+                bridge_mapping="",
+                enable_chassis_as_gw=True,
+                external_bridge_address=IPVANYNETWORK_UNSET,
+                ovs_cli=mock_ovs_cli,
+            )
+
+        mock_ovs_cli.add_bridge.assert_not_called()
+        mock_ovs_cli.del_bridge.assert_not_called()
+        mock_ovs_cli.add_port.assert_not_called()
+        mock_ovs_cli.del_port.assert_not_called()
+        mock_ovs_cli.set.assert_not_called()
 
     def test_ovs_failure(
         self,
