@@ -80,6 +80,23 @@ Display the current OVS bridge-to-physnet mappings detected on the host:
 openstack-network-agents show-bridge-setup
 ```
 
+### Moving a physnet to a different bridge
+
+Check the effective OVS mapping with `openstack-network-agents
+show-bridge-setup` before editing the snap settings. If any physnet in a
+request is already mapped to a different bridge, the snap keeps the entire
+live provider configuration. `setup-bridge` reports the current and requested
+bridges and exits with an error. The configure hook logs the refusal and
+continues so that stale settings do not block a refresh.
+
+To apply unrelated changes, submit them with the current bridge and uplink
+configuration for the existing physnet. Schedule the bridge move as a
+separate cutover with whoever manages the host networking and OVS. Prepare the
+target bridge and uplinks, coordinate the datapath and OVS mapping change,
+then apply the matching snap settings and verify the live mapping and
+connectivity. Clearing all provider settings skips provider reconciliation
+and leaves the live mapping in place.
+
 ## Development
 
 ### Requirements

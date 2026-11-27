@@ -15,6 +15,7 @@ from openstack_network_agents.core.constants import (
 )
 from openstack_network_agents.core.dynamic_routing import _write_private
 from openstack_network_agents.core.external_networking import (
+    BridgeRemapError,
     configure_ovn_encap_ip,
     configure_ovn_external_networking,
 )
@@ -91,7 +92,10 @@ def hook(snap: Snap) -> None:
     if not connected:
         logger.warning(f"{OVN_CHASSIS_PLUG} not connected; skipping OVN configure.")
     elif not ndr_only:
-        _configure_ovn_external_networking(snap)
+        try:
+            _configure_ovn_external_networking(snap)
+        except BridgeRemapError as exc:
+            logger.warning("%s", exc)
 
     ndr_host.schedule_reconcile(ndr_config)
     state = f"{other_digest}\n{ndr_digest}"
