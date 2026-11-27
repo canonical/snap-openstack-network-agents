@@ -370,7 +370,8 @@ def configure_ovn_external_networking(
             "No valid bridge mappings found; skipping external network configuration."
         )
         return
-    current_mappings = detect_current_mappings(ovs_cli)
+    existing_bridges = ovs_cli.list_bridges()
+    current_mappings = detect_current_mappings(ovs_cli, bridges=existing_bridges)
 
     changes = resolve_ovs_changes(current_mappings, mappings)
     logging.debug("OVS external networking changes: %s", changes)
@@ -414,11 +415,15 @@ def configure_ovn_external_networking(
         ovs_cli.del_bridge(bridge)
 
     for bridge in changes["added_bridges"]:
+        if bridge in existing_bridges:
+            logger.info("Using existing OVS bridge %s", bridge)
+            continue
         logging.info(f"Adding ovs bridge {bridge}")
         ovs_cli.add_bridge(
             bridge,
             "system",
             "protocols=OpenFlow13,OpenFlow15",
+            may_exist=False,
         )
     ovs_cli.set(
         "open",
