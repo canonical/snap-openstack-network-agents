@@ -17,10 +17,10 @@ on:
 permissions:
   actions: read
   contents: read
-  pull-requests: read
+  pull-requests: write
 jobs:
   review:
-    uses: canonical/openstack-agentic-skills/.github/workflows/review.lock.yml@b55a4063f688b0df48449208c49f577d8769576a
+    uses: canonical/openstack-agentic-skills/.github/workflows/review.lock.yml@5944efd0c8d9f753f3a68c79ef4b2708a507a0ca
     with:
       pr-number: ${{ inputs.pr-number }}
       head-sha: ${{ inputs.head-sha }}
