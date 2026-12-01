@@ -20,7 +20,7 @@ permissions:
   pull-requests: write
 jobs:
   review:
-    uses: canonical/openstack-agentic-skills/.github/workflows/review.lock.yml@15fe63951fcf823c8346f083aa35290d5f0af2d3
+    uses: canonical/openstack-agentic-skills/.github/workflows/review.lock.yml@f7e0d2700e450d19a0513b19506a0447cdd386b3
     with:
       pr-number: ${{ inputs.pr-number }}
       head-sha: ${{ inputs.head-sha }}
