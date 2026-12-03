@@ -34,10 +34,10 @@ Juju subordinate charm. All keys live under the `network.*` namespace:
 
 | Key | Default | Description |
 |---|---|---|
-| `network.bridge-mapping` | *(unset)* | Comma-separated `bridge:physnet:interface` triples. This is the **preferred** way to configure mappings. |
+| `network.bridge-mapping` | *(unset)* | Space-separated bridge mappings, typically `bridge:physnet:interface`. |
 | `network.enable-chassis-as-gw` | `true` | Register this chassis as an OVN gateway router. |
 | `network.external-bridge-address` | `0.0.0.0/0` | Static CIDR to assign to the bridge in localnet (single-node) mode. |
-| `network.bridge` | `br-ex` | *(Deprecated)* Single bridge name. Use `network.bridge-mapping` instead. |
+| `network.bridge` | *(unset on new installs)* | *(Deprecated)* Single bridge name. Legacy NIC-only and address-only configuration still defaults to `br-ex`. |
 | `network.physnet` | `physnet1` | *(Deprecated)* Single physnet name. Use `network.bridge-mapping` instead. |
 | `network.interface` | *(unset)* | *(Deprecated)* Single NIC name. Use `network.bridge-mapping` instead. |
 | `logging.debug` | `false` | Enable debug logging for hooks and CLI. |
@@ -47,6 +47,32 @@ Example:
 ```bash
 sudo snap set openstack-network-agents \
   network.bridge-mapping="br-ex:physnet1:enp6s0"
+```
+
+Use `br-data:physnet1:bond1:existing` to require that the operator-owned
+OVS bridge has `bond1` attached. Separate multiple expected uplinks with
+commas. Use `br-data:physnet1::existing` to require only the bridge. The
+bridge must already exist. The snap leaves its settings and ports in place
+and does not delete an operator-owned bridge when its mapping is removed.
+
+### Removing a legacy provider bridge
+
+Bridges created by older snap releases have no bridge ownership marker.
+After an upgrade, removing their physnet mapping can leave the bridge and
+any remaining ports in OVS. The snap preserves unmarked bridges because
+operator-owned bridges also lack the marker.
+
+If you have confirmed that a bridge was created by the older snap, check
+that it is absent from the current mappings, that its remaining ports are
+no longer needed, and that the host does not use the bridge for addresses
+or routes. Then delete the bridge using the deployment's `ovs-vsctl`
+against the same OVS database. For example, on a host using MicroOVN:
+
+```bash
+sudo microovn.ovs-vsctl get Open_vSwitch . external_ids:ovn-bridge-mappings
+sudo microovn.ovs-vsctl list-ports br-old
+# Run only after verifying that the bridge and its ports are unused.
+sudo microovn.ovs-vsctl del-br br-old
 ```
 
 ## CLI usage
@@ -79,6 +105,23 @@ Display the current OVS bridge-to-physnet mappings detected on the host:
 ```bash
 openstack-network-agents show-bridge-setup
 ```
+
+### Moving a physnet to a different bridge
+
+Check the effective OVS mapping with `openstack-network-agents
+show-bridge-setup` before editing the snap settings. If any physnet in a
+request is already mapped to a different bridge, the snap keeps the entire
+live provider configuration. `setup-bridge` reports the current and requested
+bridges and exits with an error. The configure hook logs the refusal and
+continues so that stale settings do not block a refresh.
+
+To apply unrelated changes, submit them with the current bridge and uplink
+configuration for the existing physnet. Schedule the bridge move as a
+separate cutover with whoever manages the host networking and OVS. Prepare the
+target bridge and uplinks, coordinate the datapath and OVS mapping change,
+then apply the matching snap settings and verify the live mapping and
+connectivity. Clearing all provider settings skips provider reconciliation
+and leaves the live mapping in place.
 
 ## Development
 
