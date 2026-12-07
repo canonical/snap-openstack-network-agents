@@ -38,10 +38,10 @@ def _del_interface_from_bridge(
     :param external_nic: Name of nic.
     """
     if external_nic in ovs_cli.list_bridge_interfaces(external_bridge):
-        logging.warning(f"Removing interface {external_nic} from {external_bridge}")
+        logger.warning(f"Removing interface {external_nic} from {external_bridge}")
         ovs_cli.del_port(external_bridge, external_nic)
     else:
-        logging.warning(f"Interface {external_nic} not connected to {external_bridge}")
+        logger.warning(f"Interface {external_nic} not connected to {external_bridge}")
 
 
 def _get_external_ports_on_bridge(ovs_cli: OVSCli, bridge: str) -> list:
@@ -110,11 +110,11 @@ def _add_interface_to_bridge(
     :param external_nic: Name of nic.
     """
     if external_nic in ovs_cli.list_bridge_interfaces(external_bridge):
-        logging.warning(
+        logger.warning(
             f"Interface {external_nic} already connected to {external_bridge}"
         )
     else:
-        logging.warning(f"Adding interface {external_nic} to {external_bridge}")
+        logger.warning(f"Adding interface {external_nic} to {external_bridge}")
         ovs_cli.add_port(
             external_bridge,
             external_nic,
@@ -139,13 +139,13 @@ def _wait_for_interface(interface: str) -> None:
     :type interface: str
     :return: None
     """
-    logging.debug(f"Waiting for {interface} to be created")
+    logger.debug(f"Waiting for {interface} to be created")
     ipr = IPRoute()
     start = time.monotonic()
     while not ipr.link_lookup(ifname=interface):  # type: ignore[attr-defined]
         if time.monotonic() - start > 30:
             raise TimeoutError(f"Timed out waiting for {interface} to be created")
-        logging.debug(f"{interface} not found, waiting...")
+        logger.debug(f"{interface} not found, waiting...")
         time.sleep(1)
 
 
@@ -159,12 +159,12 @@ def _ensure_single_nic_on_bridge(
     """
     external_ports = _get_external_ports_on_bridge(ovs_cli, external_bridge)
     if external_nic in external_ports:
-        logging.debug(f"{external_nic} already attached to {external_bridge}")
+        logger.debug(f"{external_nic} already attached to {external_bridge}")
     else:
         _add_interface_to_bridge(ovs_cli, external_bridge, external_nic)
     for p in external_ports:
         if p != external_nic:
-            logging.debug(
+            logger.debug(
                 f"Removing additional external port {p} from {external_bridge}"
             )
             _del_interface_from_bridge(ovs_cli, external_bridge, p)
@@ -179,7 +179,7 @@ def _ensure_link_up(interface: str):
     ipr = IPRoute()
     links = ipr.link_lookup(ifname=interface)  # type: ignore[attr-defined]
     if not links:
-        logging.warning(f"Interface {interface} not found when ensuring link up")
+        logger.warning(f"Interface {interface} not found when ensuring link up")
         return
     dev = links[0]
     ipr.link("set", index=dev, state="up")  # type: ignore[attr-defined]
@@ -197,7 +197,7 @@ def _add_ip_to_interface(interface: str, cidr: str) -> None:
     :type cidr: str
     :return: None
     """
-    logging.debug(f"Adding  ip {cidr} to {interface}")
+    logger.debug(f"Adding  ip {cidr} to {interface}")
     ipr = IPRoute()
     dev = ipr.link_lookup(ifname=interface)[0]  # type: ignore[attr-defined]
     ip_mask = cidr.split("/")
@@ -205,7 +205,7 @@ def _add_ip_to_interface(interface: str, cidr: str) -> None:
         ipr.addr("add", index=dev, address=ip_mask[0], mask=int(ip_mask[1]))  # type: ignore[attr-defined]
     except NetlinkError as e:
         if e.code != errno.EEXIST:
-            raise e
+            raise
 
     ipr.link("set", index=dev, state="up")  # type: ignore[attr-defined]
 
@@ -235,32 +235,32 @@ def _add_iptable_postrouting_rule(cidr: str, comment: str) -> None:
     try:
         cmd = [executable, "--check"]
         cmd.extend(rule_def)
-        logging.debug(cmd)
+        logger.debug(cmd)
         subprocess.run(cmd, capture_output=True, check=True)
     except subprocess.CalledProcessError as e:
         # --check has an RC of 1 if the rule does not exist
         if e.returncode == 1 and re.search(
             r"No.*match by that name", e.stderr.decode()
         ):
-            logging.debug(f"Postrouting iptable rule for {cidr} missing")
+            logger.debug(f"Postrouting iptable rule for {cidr} missing")
             found = False
         else:
-            logging.warning(f"Failed to lookup postrouting iptable rule for {cidr}")
+            logger.warning(f"Failed to lookup postrouting iptable rule for {cidr}")
     else:
         # If not exception was raised then the rule exists.
-        logging.debug(f"Found existing postrouting rule for {cidr}")
+        logger.debug(f"Found existing postrouting rule for {cidr}")
         found = True
     if not found:
-        logging.debug(f"Adding postrouting iptable rule for {cidr}")
+        logger.debug(f"Adding postrouting iptable rule for {cidr}")
         cmd = [executable, "--append"]
         cmd.extend(rule_def)
-        logging.debug(cmd)
+        logger.debug(cmd)
         subprocess.check_call(cmd)
 
 
 def _delete_iptable_postrouting_rule(comment: str) -> None:
     """Delete postrouting iptable rules based on comment."""
-    logging.debug("Resetting iptable rules added by openstack-hypervisor")
+    logger.debug("Resetting iptable rules added by openstack-hypervisor")
     if not comment:
         return
 
@@ -295,15 +295,15 @@ def _delete_iptable_postrouting_rule(comment: str) -> None:
                 "POSTROUTING",
                 number,
             ]
-            logging.debug(f"Deleting iptable rule: {delete_rule_cmd}")
+            logger.debug(f"Deleting iptable rule: {delete_rule_cmd}")
             subprocess.check_call(delete_rule_cmd)
     except subprocess.CalledProcessError as e:
-        logging.info(f"Error in deletion of IPtable rule: {e.stderr}")
+        logger.info(f"Error in deletion of IPtable rule: {e.stderr}")
 
 
 def _enable_chassis_as_gateway(ovs_cli: OVSCli):
     """Enable OVS as an external chassis gateway."""
-    logging.info("Enabling OVS as external gateway")
+    logger.info("Enabling OVS as external gateway")
     ovs_cli.set(
         "open",
         ".",
@@ -314,7 +314,7 @@ def _enable_chassis_as_gateway(ovs_cli: OVSCli):
 
 def _disable_chassis_as_gateway(ovs_cli: OVSCli):
     """Disable OVS as an external chassis gateway."""
-    logging.info("Disabling OVS as external gateway")
+    logger.info("Disabling OVS as external gateway")
     ovs_cli.remove("open", ".", "external_ids", "ovn-cms-options")
 
 
@@ -380,7 +380,7 @@ def configure_ovn_external_networking(
         bridge_mapping,
     )
     if not mappings:
-        logging.info(
+        logger.info(
             "No valid bridge mappings found; skipping external network configuration."
         )
         return
@@ -402,7 +402,7 @@ def configure_ovn_external_networking(
     )
 
     changes = resolve_ovs_changes(current_mappings, mappings)
-    logging.debug("OVS external networking changes: %s", changes)
+    logger.debug("OVS external networking changes: %s", changes)
 
     if remaps := changes["bridge_remaps"]:
         details = ", ".join(
@@ -415,7 +415,7 @@ def configure_ovn_external_networking(
         )
 
     if len(mappings) > 1 and local_access:
-        logging.warning(
+        logger.warning(
             "External bridge address configuration is supported only for localnet (i.e. no external nics)."
         )
         return
@@ -483,7 +483,7 @@ def configure_ovn_external_networking(
         if bridge in existing_bridges:
             logger.info("Using existing OVS bridge %s", bridge)
             continue
-        logging.info(f"Adding ovs bridge {bridge}")
+        logger.info(f"Adding ovs bridge {bridge}")
         ovs_cli.add_bridge(
             bridge,
             "system",
@@ -510,7 +510,7 @@ def configure_ovn_external_networking(
     if len(mappings) == 1 and local_access:
         # We only support localnet mode for a single virtual physnet
         mapping = mappings[0]
-        logging.info(f"configuring external bridge {mapping.bridge}")
+        logger.info(f"configuring external bridge {mapping.bridge}")
         _add_ip_to_interface(mapping.bridge, external_bridge_address)
         external_network = ipaddress.ip_interface(external_bridge_address).network
         _add_iptable_postrouting_rule(str(external_network), comment)
@@ -524,13 +524,13 @@ def configure_ovn_external_networking(
     for mapping in mappings:
         if mapping.require_existing_bridge:
             continue
-        logging.info(f"Resetting external bridge {mapping.bridge} configuration")
+        logger.info(f"Resetting external bridge {mapping.bridge} configuration")
         if mapping.interface:
-            logging.info(f"Adding {mapping.interface} to {mapping.bridge}")
+            logger.info(f"Adding {mapping.interface} to {mapping.bridge}")
             _ensure_single_nic_on_bridge(ovs_cli, mapping.bridge, mapping.interface)
             _ensure_link_up(mapping.interface)
         else:
-            logging.info(f"Removing nics from {mapping.bridge}")
+            logger.info(f"Removing nics from {mapping.bridge}")
             _del_external_nics_from_bridge(ovs_cli, mapping.bridge)
     machine_id = get_machine_id()
 

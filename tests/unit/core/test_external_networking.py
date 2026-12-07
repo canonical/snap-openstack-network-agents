@@ -740,11 +740,15 @@ class TestConfigureOvnExternalNetworking:
         call_args = mock_ovs_cli.set.call_args_list
         set_mapping_call = None
         for call_obj in call_args:
-            args, kwargs = call_obj
-            if len(args) >= 4 and args[0] == "open" and args[1] == ".":
-                if "ovn-bridge-mappings" in str(args[3]):
-                    set_mapping_call = args[3].get("ovn-bridge-mappings", "")
-                    break
+            args, _ = call_obj
+            if (
+                len(args) >= 4
+                and args[0] == "open"
+                and args[1] == "."
+                and "ovn-bridge-mappings" in str(args[3])
+            ):
+                set_mapping_call = args[3].get("ovn-bridge-mappings", "")
+                break
 
         assert set_mapping_call is not None
         assert "physnet1:br-ex" in set_mapping_call
