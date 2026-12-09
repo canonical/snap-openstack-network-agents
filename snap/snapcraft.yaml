@@ -10,6 +10,7 @@ description: |
       connectivity.
     - NIC discovery: identifies candidate uplink interfaces, filtering out
       virtual devices and bond members.
+    - Optional Neutron Dynamic Routing agents supervised by Pebble.
     - A CLI for manual inspection and one-shot configuration
       (setup-bridge, show-bridge-setup, list-nics).
 
@@ -33,6 +34,9 @@ platforms:
   s390x:
 
 plugs:
+  shared-memory:
+    interface: shared-memory
+    private: true
   network-control:
     interface: network-control
   network:
@@ -41,12 +45,43 @@ plugs:
     interface: content
     target: $SNAP_DATA/microovn/chassis
 
+slots:
+  openstack-network-agents-logs:
+    interface: content
+    content: logs
+    source:
+      read:
+        - $SNAP_COMMON/ndr-logs
+
 apps:
   openstack-network-agents:
     environment:
       # Ensure site packages are loaded first
       PYTHONPATH: $SNAP/usr/lib/python3.12:$SNAP/usr/lib/python3.12/site-packages:$SNAP/lib/python3.12:$SNAP/lib/python3.12/site-packages:$SNAP/usr/lib/python3/dist-packages:$PYTHONPATH
     command: bin/openstack-network-agents
+    plugs:
+      - network
+      - network-control
+      - ovn-chassis
+      - firewall-control
+
+  pebble:
+    command: bin/openstack-network-agents start-pebble
+    daemon: simple
+    install-mode: disable
+    restart-condition: on-failure
+    environment:
+      PEBBLE: $SNAP_COMMON/pebble
+    plugs:
+      - network
+      - network-bind
+      - shared-memory
+
+  ndr-host:
+    command: bin/openstack-network-agents dynamic-routing watch
+    daemon: simple
+    install-mode: disable
+    restart-condition: on-failure
     plugs:
       - network
       - network-control
@@ -78,7 +113,10 @@ parts:
       - cargo
       - rustc
     stage-packages:
+      - iproute2
+      - nftables
       - openvswitch-switch
+      - neutron-bgp-dragent
     python-requirements:
       - requirements.txt
     override-build: |
@@ -86,8 +124,25 @@ parts:
       craftctl default
       snap-helpers write-hooks
 
+      # Drop symlinks to the host's IEEE registry files.
+      for registry in iab.txt oui.txt; do
+        registry_path="$CRAFT_PART_INSTALL/usr/lib/python3/dist-packages/netaddr/eui/$registry"
+        if [ -L "$registry_path" ]; then
+          unlink "$registry_path" || exit 1
+        fi
+      done
+
+  pebble:
+    plugin: nil
+    stage-snaps:
+      - pebble@latest/stable
+    stage:
+      - bin/pebble
+
 hooks:
   install:
     plugs: [network, network-control, ovn-chassis, firewall-control]
   configure:
+    plugs: [network, network-control, ovn-chassis, firewall-control]
+  remove:
     plugs: [network, network-control, ovn-chassis, firewall-control]
