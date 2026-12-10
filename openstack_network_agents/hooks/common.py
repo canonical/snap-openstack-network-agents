@@ -9,13 +9,14 @@ from snaphelpers import Snap
 logger = logging.getLogger(__name__)
 
 UNSET = ""
+LEGACY_EXTERNAL_BRIDGE = "br-ex"
 IPVANYNETWORK_UNSET = "0.0.0.0/0"
 DEFAULT_CONFIG = {
     "logging.debug": "false",
     # Deprecated
     "network.interface": UNSET,
     # Deprecated
-    "network.bridge": "br-ex",
+    "network.bridge": UNSET,
     # Deprecated
     "network.physnet": "physnet1",
     "network.bridge-mapping": UNSET,
@@ -33,7 +34,7 @@ def update_default_config(snap: Snap) -> None:
     :type snap: Snap
     :return: None
     """
-    option_keys = set(k.split(".")[0] for k in DEFAULT_CONFIG.keys())
+    option_keys = {k.split(".")[0] for k in DEFAULT_CONFIG}
     current_options = snap.config.get_options(*option_keys)
     missing_options = {}
     for option, default in DEFAULT_CONFIG.items():

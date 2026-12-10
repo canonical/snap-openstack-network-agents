@@ -6,7 +6,7 @@ from unittest.mock import Mock, call, patch
 
 import pytest
 
-from openstack_network_agents.hooks import configure
+from openstack_network_agents.hooks import common, configure
 
 
 @pytest.mark.parametrize(
@@ -62,9 +62,16 @@ def test_configure_ovn_only_skipped_for_ndr_only_updates(tmp_path, change, expec
 
 
 @pytest.mark.parametrize(
-    "ovn_connected", [True, False], ids=["connected", "disconnected"]
+    "ovn_connected, remap_refused",
+    [
+        pytest.param(True, False, id="connected"),
+        pytest.param(False, False, id="disconnected"),
+        pytest.param(True, True, id="remap-refused"),
+    ],
 )
-def test_configure_schedules_dynamic_routing_once(tmp_path, ovn_connected):
+def test_configure_schedules_dynamic_routing_once(
+    tmp_path, caplog, ovn_connected, remap_refused
+):
     snap = Mock(
         paths=SimpleNamespace(common=tmp_path, data=tmp_path, snap=tmp_path / "snap")
     )
@@ -72,6 +79,10 @@ def test_configure_schedules_dynamic_routing_once(tmp_path, ovn_connected):
     snap.config.get_options.return_value.as_dict.return_value = {"ndr": ndr_config}
     snap.config.get_options.return_value.get.return_value = ndr_config
     lifecycle = Mock()
+    if remap_refused:
+        lifecycle.configure_ovn.side_effect = configure.BridgeRemapError(
+            "Provider bridge remap refused"
+        )
 
     with (
         patch.object(configure, "setup_logging"),
@@ -98,6 +109,8 @@ def test_configure_schedules_dynamic_routing_once(tmp_path, ovn_connected):
         expected_calls.append(call.configure_ovn(snap))
     expected_calls.append(call.schedule_ndr(lifecycle.validate_ndr.return_value))
     assert lifecycle.mock_calls == expected_calls
+    if remap_refused:
+        assert "Provider bridge remap refused" in caplog.text
 
 
 def test_invalid_ndr_in_mixed_update_does_not_change_ovn(tmp_path):
@@ -143,3 +156,14 @@ def test_invalid_ndr_in_mixed_update_does_not_change_ovn(tmp_path):
     ovn.assert_not_called()
     snapctl.assert_not_called()
     assert not (tmp_path / "configure-state").exists()
+
+
+def test_defaults_do_not_create_an_implicit_external_bridge():
+    snap = Mock()
+    snap.config.get_options.return_value = {}
+
+    common.update_default_config(snap)
+
+    defaults = snap.config.set.call_args.args[0]
+    assert "network.bridge" not in defaults
+    assert defaults["network.physnet"] == "physnet1"

@@ -5,6 +5,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import socket
 import subprocess
 import uuid
 from collections.abc import Generator
@@ -14,6 +15,8 @@ from typing import TypedDict
 DEFAULT_LAA_MAC_PREFIX = "0a:c5"
 INTEGRATION_BRIDGE = "br-int"
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True)
 class BridgeMapping:
@@ -22,6 +25,8 @@ class BridgeMapping:
     bridge: str
     physnet: str
     interface: str | None
+    require_existing_bridge: bool = False
+    expected_uplinks: tuple[str, ...] = ()
 
     def physnet_bridge_pair(self) -> str:
         """Return the physnet:bridge pair string."""
@@ -47,7 +52,7 @@ class InterfaceChanges(TypedDict):
 class BridgeResolutionStatus(TypedDict):
     """Status of bridge resolution between old and new configurations."""
 
-    renamed_bridges: list[tuple[str, str]]
+    bridge_remaps: dict[str, tuple[str, str]]
     added_bridges: list[str]
     removed_bridges: list[str]
     interface_changes: dict[str, InterfaceChanges]
@@ -223,7 +228,7 @@ class OVSCli:
         if timeout is not None:
             cmd.append(f"--timeout={timeout}")
         cmd.extend(args)
-        logging.debug("Executing command: %s", " ".join(cmd))
+        logger.debug("Executing command: %s", " ".join(cmd))
 
         try:
             completed = subprocess.run(  # nosec B603
@@ -321,14 +326,18 @@ class OVSCli:
 
         return sorted(bridge_ifaces & actual_ifaces)
 
-    def get_bridge_physnet_map(self) -> dict[str, str]:
+    def get_bridge_physnet_map(self, *, fail_on_error: bool = False) -> dict[str, str]:
         """Return a bridge-to-physnet mapping from the global OVS configuration.
+
+        Args:
+            fail_on_error: Raise on a failed read instead of returning an empty map.
 
         Returns:
             Dictionary mapping bridge names to physnet names.
         """
         try:
             raw_value = self.vsctl(
+                "--if-exists",
                 "get",
                 "open",
                 ".",
@@ -336,6 +345,8 @@ class OVSCli:
                 skip_transaction=True,
             )
         except OVSCommandError:
+            if fail_on_error:
+                raise
             return {}
 
         normalized = _normalize_ovs_vsctl_value(raw_value)
@@ -347,7 +358,7 @@ class OVSCli:
             if not pair.strip():
                 continue
             if ":" not in pair:
-                logging.debug("Skipping malformed bridge mapping entry: %s", pair)
+                logger.debug("Skipping malformed bridge mapping entry: %s", pair)
                 continue
             physnet, bridge = pair.split(":", 1)
             physnet = physnet.strip()
@@ -372,7 +383,7 @@ class OVSCli:
             OVSCommandError: If the command fails.
         """
         if not settings:
-            logging.warning("No ovs values to set, skipping...")
+            logger.warning("No ovs values to set, skipping...")
             return
 
         args = ["set", table, record]
@@ -438,7 +449,11 @@ class OVSCli:
         return json.loads(output)
 
     def add_bridge(
-        self, bridge_name: str, datapath_type: str = "system", *cmd_args: str
+        self,
+        bridge_name: str,
+        datapath_type: str = "system",
+        *cmd_args: str,
+        may_exist: bool = True,
     ) -> None:
         """Add a bridge to OVS.
 
@@ -446,12 +461,12 @@ class OVSCli:
             bridge_name: Name of the bridge to add.
             datapath_type: Datapath type ("system" or "netdev").
             *cmd_args: Additional arguments to pass (e.g., "protocols=OpenFlow13").
+            may_exist: Whether to apply the settings to an existing bridge.
 
         Raises:
             OVSCommandError: If the command fails.
         """
         args = [
-            "--may-exist",
             "add-br",
             bridge_name,
             "--",
@@ -460,6 +475,8 @@ class OVSCli:
             bridge_name,
             f"datapath_type={datapath_type}",
         ]
+        if may_exist:
+            args.insert(0, "--may-exist")
         args.extend(cmd_args)
         self.vsctl(*args)
 
@@ -615,13 +632,13 @@ class OVSCli:
         args = ["remove", table, record, column, key]
         try:
             self.vsctl(*args)
-            logging.debug("Removed %s:%s from %s.%s", column, key, table, record)
+            logger.debug("Removed %s:%s from %s.%s", column, key, table, record)
             return True
         except OVSCommandError as exc:
             # Check if error is due to key not existing
             error_msg = str(exc).lower()
             if "not found" in error_msg or "no such key" in error_msg:
-                logging.debug(
+                logger.debug(
                     "Key %s not found in %s.%s, treating as no-op", key, table, record
                 )
                 return False
@@ -661,7 +678,7 @@ class OVSCli:
                     f"SSL {file_type} file is not readable: {file_path}"
                 )
 
-        logging.info("Configuring OVS SSL with certificate: %s", certificate)
+        logger.info("Configuring OVS SSL with certificate: %s", certificate)
         self.vsctl("set-ssl", private_key, certificate, ca_cert)
 
     def appctl(self, *args: str) -> str:
@@ -689,7 +706,7 @@ class OVSCli:
             cmd.extend(["--target", self.switchd_ctl_socket])
 
         cmd.extend(args)
-        logging.debug("Executing command: %s", " ".join(cmd))
+        logger.debug("Executing command: %s", " ".join(cmd))
 
         try:
             completed = subprocess.run(  # nosec B603
@@ -731,7 +748,7 @@ class OVSCli:
             return False
 
 
-def resolve_bridge_mappings(  # noqa: C901
+def resolve_bridge_mappings(
     external_bridge: str,
     physnet_name: str,
     external_nic: str,
@@ -753,7 +770,7 @@ def resolve_bridge_mappings(  # noqa: C901
 
     seen_physnets: list[str] = []
     seen_bridges: list[str] = []
-    seen_interfaces: list[str] = []
+    seen_interfaces: set[str] = set()
 
     if bridge_mapping:
         for mapping in bridge_mapping.strip().split(" "):
@@ -761,54 +778,81 @@ def resolve_bridge_mappings(  # noqa: C901
                 # whitespaces only
                 continue
             split = mapping.split(":")
+            require_existing_bridge = len(split) == 4 and split[3] == "existing"
+            expected_uplinks: tuple[str, ...] = ()
             if len(split) == 2:
                 bridge, physnet = split
                 iface = None
             elif len(split) == 3:
                 bridge, physnet, iface = split
+                if iface == "existing":
+                    try:
+                        socket.if_nametoindex(iface)
+                    except OSError as exc:
+                        raise ValueError(
+                            f"Invalid provider bridge mapping {mapping!r}: "
+                            f"use {bridge}:{physnet}::existing to adopt a bridge"
+                        ) from exc
+            elif require_existing_bridge:
+                bridge, physnet = split[:2]
+                iface = None
+                if not bridge or not physnet or bridge == INTEGRATION_BRIDGE:
+                    raise ValueError(f"Invalid existing bridge mapping: {mapping}")
+                if split[2]:
+                    expected_uplinks = tuple(split[2].split(","))
+                    if any(
+                        not uplink or uplink == bridge for uplink in expected_uplinks
+                    ):
+                        raise ValueError(f"Invalid existing bridge uplink: {mapping}")
             else:
                 raise ValueError("Invalid mapping format")
             if physnet in seen_physnets:
                 raise ValueError(f"Duplicate physnet in mapping: {physnet}")
             if bridge in seen_bridges:
                 raise ValueError(f"Duplicate bridge in mapping: {bridge}")
-            if iface and iface in seen_interfaces:
-                raise ValueError(f"Duplicate interface in mapping: {iface}")
+            for uplink in (iface,) if iface else expected_uplinks:
+                if uplink in seen_interfaces:
+                    raise ValueError(f"Duplicate interface in mapping: {uplink}")
+                seen_interfaces.add(uplink)
             seen_physnets.append(physnet)
             seen_bridges.append(bridge)
-            if iface:
-                seen_interfaces.append(iface)
-            mappings.append(BridgeMapping(bridge, physnet, iface or None))
+            mappings.append(
+                BridgeMapping(
+                    bridge,
+                    physnet,
+                    iface or None,
+                    require_existing_bridge,
+                    expected_uplinks,
+                )
+            )
     elif external_bridge and physnet_name:
         mappings.append(
             BridgeMapping(external_bridge, physnet_name, external_nic or None)
         )
     else:
-        logging.info("No OVN external networking configuration found.")
+        logger.info("No OVN external networking configuration found.")
 
     return mappings
 
 
-def resolve_ovs_changes(  # noqa: C901
+def resolve_ovs_changes(
     previous_mapping: list[BridgeMapping], new_mapping: list[BridgeMapping]
 ) -> BridgeResolutionStatus:
     """This function outputs a structured status of changes between 2 mappings.
 
     We need to detect:
-      - Renamed bridges (detected by tracking physnet changes,
-                         handled by keeping the existing bridge name)
+      - Physnets requested on a different bridge from their current mapping
       - New bridge
       - Removed bridge
       - Interface removed from which bridge
       - Interface added to which bridge
       - An interface cannot be in 2 bridges
 
-    We use physnet to help detect a bridge rename and handle it smoothly.
-    The physnet is the primary identifier - if the same physnet points to a different
-    bridge name, that's a rename attempt.
+    A requested remap suppresses all other provider changes, since another
+    mapping could move an uplink away from the current bridge.
     """
     status: BridgeResolutionStatus = {
-        "renamed_bridges": [],
+        "bridge_remaps": {},
         "added_bridges": [],
         "removed_bridges": [],
         "interface_changes": {},
@@ -817,6 +861,14 @@ def resolve_ovs_changes(  # noqa: C901
     # Build physnet-to-bridge mappings for both old and new configs
     prev_physnet_map: dict[str, str] = {m.physnet: m.bridge for m in previous_mapping}
     new_physnet_map: dict[str, str] = {m.physnet: m.bridge for m in new_mapping}
+
+    for physnet in sorted(prev_physnet_map.keys() & new_physnet_map.keys()):
+        current = prev_physnet_map[physnet]
+        requested = new_physnet_map[physnet]
+        if current != requested:
+            status["bridge_remaps"][physnet] = (current, requested)
+    if status["bridge_remaps"]:
+        return status
 
     # Build bridge-to-interface mappings
     prev_bridge_interfaces: dict[str, set[str]] = {}
@@ -833,60 +885,27 @@ def resolve_ovs_changes(  # noqa: C901
         if m.interface:
             new_bridge_interfaces[m.bridge].add(m.interface)
 
-    # Track all physnets we've seen
-    all_physnets = set(prev_physnet_map.keys()) | set(new_physnet_map.keys())
-
-    # Track which bridges are accounted for
-    renamed_old_bridges = set()
-    renamed_new_bridges = set()
-
-    # Detect renamed bridges by tracking physnet identity
-    for physnet in all_physnets:
-        prev_bridge = prev_physnet_map.get(physnet)
-        new_bridge = new_physnet_map.get(physnet)
-
-        if prev_bridge and new_bridge and prev_bridge != new_bridge:
-            # Same physnet, different bridge name = rename attempt
-            status["renamed_bridges"].append((prev_bridge, new_bridge))
-            renamed_old_bridges.add(prev_bridge)
-            renamed_new_bridges.add(new_bridge)
-
     # Detect removed bridges (existed before, physnet no longer exists)
     prev_bridges = set(prev_physnet_map.values())
     new_bridges = set(new_physnet_map.values())
 
-    removed_bridges = prev_bridges - new_bridges - renamed_old_bridges
+    removed_bridges = prev_bridges - new_bridges
     status["removed_bridges"].extend(sorted(removed_bridges))
 
     # Detect added bridges (new physnet with new bridge)
-    added_bridges = new_bridges - prev_bridges - renamed_new_bridges
+    added_bridges = new_bridges - prev_bridges
     status["added_bridges"].extend(sorted(added_bridges))
 
     # Detect interface changes
-    # For each physnet, compare interfaces between old and new
-    for physnet in all_physnets:
-        prev_bridge = prev_physnet_map.get(physnet)
-        new_bridge = new_physnet_map.get(physnet)
-
-        if not prev_bridge and not new_bridge:
-            continue
-
-        # Use the old bridge name for tracking (since renames aren't supported)
-        # Even for renamed bridges, we track changes under the old bridge name
-        tracking_bridge: str = prev_bridge if prev_bridge else new_bridge  # type: ignore
-
-        prev_interfaces: set[str] = (
-            prev_bridge_interfaces.get(prev_bridge, set()) if prev_bridge else set()
-        )
-        new_interfaces: set[str] = (
-            new_bridge_interfaces.get(new_bridge, set()) if new_bridge else set()
-        )
+    for bridge in sorted(prev_bridges | new_bridges):
+        prev_interfaces = prev_bridge_interfaces.get(bridge, set())
+        new_interfaces = new_bridge_interfaces.get(bridge, set())
 
         removed: set[str] = prev_interfaces - new_interfaces
         added: set[str] = new_interfaces - prev_interfaces
 
         if removed or added:
-            status["interface_changes"][tracking_bridge] = {
+            status["interface_changes"][bridge] = {
                 "removed": sorted(removed),
                 "added": sorted(added),
             }
@@ -894,40 +913,48 @@ def resolve_ovs_changes(  # noqa: C901
     return status
 
 
-def update_mappings_from_rename(
+def validate_uplink_ownership(
+    ovs_cli: OVSCli,
+    bridges: list[str],
     mappings: list[BridgeMapping],
-    renames: list[tuple[str, str]],
-) -> list[BridgeMapping]:
-    """Update bridge mappings based on renames.
+    removals: set[tuple[str, str]],
+) -> None:
+    """Refuse uplink assignments that would take a port from another bridge."""
+    requested = {
+        mapping.interface: mapping.bridge for mapping in mappings if mapping.interface
+    }
+    if not requested:
+        return
 
-    We don't want to recreate the bridges on rename, so we keep the old
-    bridge names in the mappings.
-    """
-    if not renames:
-        return mappings
-
-    rename_dict = dict((new_name, old_name) for old_name, new_name in renames)
-    updated_mappings = []
-    for mapping in mappings:
-        if mapping.bridge not in rename_dict:
-            updated_mappings.append(mapping)
+    targets = set(requested.values())
+    for bridge in bridges:
+        if targets == {bridge}:
             continue
-        new_bridge = rename_dict.get(mapping.bridge, mapping.bridge)
-        updated_mappings.append(
-            BridgeMapping(
-                physnet=mapping.physnet,
-                bridge=new_bridge,
-                interface=mapping.interface,
-            )
-        )
-    return updated_mappings
+        # A native OVS bond has a Port name and separate Interface names.
+        attached = ovs_cli.vsctl(
+            "list-ports", bridge, "--", "list-ifaces", bridge, skip_transaction=True
+        ).splitlines()
+        for uplink in attached:
+            target = requested.get(uplink)
+            if target and target != bridge and (bridge, uplink) not in removals:
+                raise ValueError(
+                    f"Cannot attach uplink {uplink} to {target}: "
+                    f"it is already attached to {bridge}"
+                )
 
 
-def detect_current_mappings(ovs_cli: OVSCli | None = None) -> list[BridgeMapping]:  # noqa: C901
+def detect_current_mappings(
+    ovs_cli: OVSCli | None = None,
+    *,
+    bridges: list[str] | None = None,
+    fail_on_error: bool = False,
+) -> list[BridgeMapping]:
     """Detect current bridge mappings from system configuration.
 
     Args:
         ovs_cli: Optional OVSCli instance to use. If not provided, a new one is created.
+        bridges: Existing bridge names, if already read by the caller.
+        fail_on_error: Require a successful read before reconciling OVS state.
 
     Returns:
         List of BridgeMapping objects representing current system state.
@@ -935,17 +962,20 @@ def detect_current_mappings(ovs_cli: OVSCli | None = None) -> list[BridgeMapping
     if ovs_cli is None:
         ovs_cli = OVSCli()
 
-    try:
-        bridges = ovs_cli.list_bridges()
-    except OVSCommandError as exc:
-        logging.warning("Unable to query OVS bridges: %s", exc)
-        return []
+    if bridges is None:
+        try:
+            bridges = ovs_cli.list_bridges()
+        except OVSCommandError as exc:
+            if fail_on_error:
+                raise
+            logger.warning("Unable to query OVS bridges: %s", exc)
+            return []
 
     if not bridges:
-        logging.info("No OVS bridges found while detecting current mappings.")
+        logger.info("No OVS bridges found while detecting current mappings.")
         return []
 
-    bridge_physnet_map = ovs_cli.get_bridge_physnet_map()
+    bridge_physnet_map = ovs_cli.get_bridge_physnet_map(fail_on_error=fail_on_error)
     mappings: list[BridgeMapping] = []
     seen: set[tuple[str, str, str | None]] = set()
 
@@ -961,7 +991,7 @@ def detect_current_mappings(ovs_cli: OVSCli | None = None) -> list[BridgeMapping
         physnet = bridge_physnet_map.get(bridge)
 
         if not physnet:
-            logging.warning(
+            logger.warning(
                 "Physnet mapping missing for bridge %s; skipping.",
                 bridge,
             )
@@ -970,7 +1000,9 @@ def detect_current_mappings(ovs_cli: OVSCli | None = None) -> list[BridgeMapping
         try:
             interfaces = ovs_cli.list_bridge_interfaces(bridge)
         except OVSCommandError as exc:
-            logging.warning("Failed to list interfaces for bridge %s: %s", bridge, exc)
+            if fail_on_error:
+                raise
+            logger.warning("Failed to list interfaces for bridge %s: %s", bridge, exc)
             add_mapping((bridge, physnet, None))
             continue
 
