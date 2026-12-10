@@ -16,6 +16,7 @@ from openstack_network_agents.core.bridge_datapath import (
     detect_current_mappings,
     resolve_bridge_mappings,
     resolve_ovs_changes,
+    validate_uplink_ownership,
 )
 from openstack_network_agents.hooks.common import (
     IPVANYNETWORK_UNSET,
@@ -432,6 +433,7 @@ def configure_ovn_external_networking(
                     f"{', '.join(sorted(missing_uplinks))}"
                 )
 
+    removals = []
     for bridge_name, change in changes["interface_changes"].items():
         if bridge_name in adopted_bridges:
             continue
@@ -445,9 +447,13 @@ def configure_ovn_external_networking(
                     f"bridge {bridge_name}"
                 )
                 continue
-            logger.info(f"Removing interface {iface} from bridge {bridge_name}")
-            _del_interface_from_bridge(ovs_cli, bridge_name, iface)
-            # Adding interfaces is handled later.
+            removals.append((bridge_name, iface))
+
+    if not local_access:
+        validate_uplink_ownership(ovs_cli, existing_bridges, mappings, set(removals))
+    for bridge, iface in removals:
+        logger.info(f"Removing interface {iface} from bridge {bridge}")
+        _del_interface_from_bridge(ovs_cli, bridge, iface)
 
     for bridge_name in changes["removed_bridges"]:
         bridge_ids = ovs_cli.list_table("Bridge", bridge_name, ["external_ids"]).get(
