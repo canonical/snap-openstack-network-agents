@@ -550,6 +550,45 @@ class TestConfigureOvnExternalNetworking:
         mock_ovs_cli.add_bridge.assert_not_called()
         mock_external_networking_deps["ensure_single_nic_on_bridge"].assert_not_called()
 
+    @pytest.mark.parametrize("adoption", ["", "br-data:physnet1::existing "])
+    def test_refuses_uplink_attached_to_another_bridge(
+        self, mock_external_networking_deps, mock_ovs_cli, adoption
+    ):
+        mock_ovs_cli.list_bridges.return_value = ["br-data"]
+        mock_ovs_cli.list_bridge_interfaces.return_value = ["bond1"]
+        mock_ovs_cli.vsctl.return_value = "bond1\n"
+
+        with pytest.raises(ValueError, match="bond1.*br-new.*br-data"):
+            configure_ovn_external_networking(
+                "",
+                "",
+                "",
+                adoption + "br-new:physnet2:bond1",
+                True,
+                IPVANYNETWORK_UNSET,
+                mock_ovs_cli,
+            )
+
+        mock_ovs_cli.set.assert_not_called()
+        mock_ovs_cli.add_bridge.assert_not_called()
+        mock_ovs_cli.del_bridge.assert_not_called()
+        mock_ovs_cli.del_port.assert_not_called()
+        mock_external_networking_deps["ensure_single_nic_on_bridge"].assert_not_called()
+
+    @pytest.mark.parametrize("exists", [False, True])
+    def test_adoption_typo_preserves_literal_interface_name(self, exists):
+        raw = "br-data:physnet1:existing"
+        with patch("socket.if_nametoindex") as lookup:
+            if exists:
+                lookup.return_value = 7
+                assert resolve_bridge_mappings("", "", "", raw) == [
+                    BridgeMapping("br-data", "physnet1", "existing")
+                ]
+            else:
+                lookup.side_effect = OSError
+                with pytest.raises(ValueError, match="br-data:physnet1::existing"):
+                    resolve_bridge_mappings("", "", "", raw)
+
     def test_reusing_an_adopted_uplink_in_another_mapping_fails(self):
         with pytest.raises(ValueError, match="Duplicate interface.*bond1"):
             resolve_bridge_mappings(
