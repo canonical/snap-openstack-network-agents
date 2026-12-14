@@ -12,6 +12,7 @@ from pyroute2 import IPRoute
 from pyroute2.netlink.exceptions import NetlinkError
 
 from openstack_network_agents.core.bridge_datapath import (
+    BridgeMapping,
     OVSCli,
     OVSCommandError,
     _normalize_ovs_vsctl_value,
@@ -26,6 +27,7 @@ from openstack_network_agents.hooks.common import (
 )
 
 logger = logging.getLogger(__name__)
+MICROOVN_BGP_INTERCONNECT = "microovn-ic"
 
 
 class BridgeRemapError(RuntimeError):
@@ -383,6 +385,25 @@ def configure_ovn_encap_ip(
     )
 
 
+def _interconnect_mac_mappings(ovs_cli: OVSCli, physnets: set[str]) -> dict[str, str]:
+    """Read live chassis MAC entries for MicroOVN-managed physnets."""
+    raw_value = ovs_cli.vsctl(
+        "--if-exists",
+        "get",
+        "open",
+        ".",
+        "external_ids:ovn-chassis-mac-mappings",
+        skip_transaction=True,
+    )
+    mappings = {}
+    for entry in (_normalize_ovs_vsctl_value(raw_value) or "").split(","):
+        physnet, _, mac = entry.partition(":")
+        physnet = physnet.strip()
+        if physnet in physnets and mac.strip():
+            mappings[physnet] = entry.strip()
+    return mappings
+
+
 def configure_ovn_external_networking(
     bridge: str | None,
     physnet: str,
@@ -423,7 +444,36 @@ def configure_ovn_external_networking(
             "No valid bridge mappings found; skipping external network configuration."
         )
         return
+    if any(mapping.bridge == MICROOVN_BGP_INTERCONNECT for mapping in mappings):
+        raise ValueError(f"{MICROOVN_BGP_INTERCONNECT} is managed by MicroOVN")
     existing_bridges = ovs_cli.list_bridges()
+    current_mappings = detect_current_mappings(
+        ovs_cli, bridges=existing_bridges, fail_on_error=True
+    )
+    interconnect = {
+        mapping.physnet: mapping
+        for mapping in current_mappings
+        if mapping.bridge == MICROOVN_BGP_INTERCONNECT
+    }
+    # Publish MicroOVN's mapping after handoff and leave its ports untouched.
+    configured_mappings = mappings
+    for mapping in configured_mappings:
+        if live := interconnect.get(mapping.physnet):
+            logger.warning(
+                "Keeping MicroOVN-managed mapping %s in place of configured mapping %s. "
+                "Moving this provider network requires a separate cutover.",
+                live.physnet_bridge_pair(),
+                mapping.physnet_bridge_pair(),
+            )
+    mappings = [
+        mapping
+        for mapping in configured_mappings
+        if mapping.physnet not in interconnect
+    ]
+    mappings.extend(
+        BridgeMapping(mapping.bridge, mapping.physnet, None)
+        for mapping in interconnect.values()
+    )
     adopted_bridges = {
         mapping.bridge for mapping in mappings if mapping.require_existing_bridge
     }
@@ -437,11 +487,13 @@ def configure_ovn_external_networking(
             "An adopted provider bridge cannot be used for local networking."
         )
 
-    current_mappings = detect_current_mappings(
-        ovs_cli, bridges=existing_bridges, fail_on_error=True
+    changes = resolve_ovs_changes(
+        current_mappings,
+        mappings,
+        authoritative_bridges={
+            physnet: mapping.bridge for physnet, mapping in interconnect.items()
+        },
     )
-
-    changes = resolve_ovs_changes(current_mappings, mappings)
     logger.debug("OVS external networking changes: %s", changes)
 
     if remaps := changes["bridge_remaps"]:
@@ -454,9 +506,10 @@ def configure_ovn_external_networking(
             "No provider changes were applied."
         )
 
-    if len(mappings) > 1 and local_access:
+    if local_access and (len(mappings) > 1 or interconnect):
         logger.warning(
-            "External bridge address configuration is supported only for localnet (i.e. no external nics)."
+            "External bridge address configuration requires a single localnet "
+            "mapping without a MicroOVN interconnect."
         )
         return
 
@@ -472,9 +525,12 @@ def configure_ovn_external_networking(
                     f"{', '.join(sorted(missing_uplinks))}"
                 )
 
+    interconnect_macs = (
+        _interconnect_mac_mappings(ovs_cli, set(interconnect)) if interconnect else {}
+    )
     removals = []
     for bridge_name, change in changes["interface_changes"].items():
-        if bridge_name in adopted_bridges:
+        if bridge_name in adopted_bridges or bridge_name == MICROOVN_BGP_INTERCONNECT:
             continue
         for iface in change["removed"]:
             # Only remove interfaces that this snap added. Interfaces attached
@@ -548,7 +604,10 @@ def configure_ovn_external_networking(
     )
 
     for mapping in mappings:
-        if not mapping.require_existing_bridge:
+        if (
+            not mapping.require_existing_bridge
+            and mapping.bridge != MICROOVN_BGP_INTERCONNECT
+        ):
             _wait_for_interface(mapping.bridge)
 
     comment = "openstack-network-agents external network rule"
@@ -567,7 +626,10 @@ def configure_ovn_external_networking(
     _delete_iptable_postrouting_rule(comment)
 
     for mapping in mappings:
-        if mapping.require_existing_bridge:
+        if (
+            mapping.require_existing_bridge
+            or mapping.bridge == MICROOVN_BGP_INTERCONNECT
+        ):
             continue
         logger.info(f"Resetting external bridge {mapping.bridge} configuration")
         if mapping.interface:
@@ -578,16 +640,16 @@ def configure_ovn_external_networking(
             logger.info(f"Removing nics from {mapping.bridge}")
             _del_external_nics_from_bridge(ovs_cli, mapping.bridge)
     machine_id = get_machine_id()
-
+    chassis_macs = {
+        mapping.physnet: mapping.physnet_mac_pair(machine_id)
+        for mapping in configured_mappings
+    }
+    chassis_macs.update(interconnect_macs)
     ovs_cli.set(
         "open",
         ".",
         "external_ids",
-        {
-            "ovn-chassis-mac-mappings": ",".join(
-                mapping.physnet_mac_pair(machine_id) for mapping in mappings
-            )
-        },
+        {"ovn-chassis-mac-mappings": ",".join(chassis_macs.values())},
     )
 
     if enable_chassis_as_gw:
