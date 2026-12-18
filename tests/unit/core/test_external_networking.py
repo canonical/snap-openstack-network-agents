@@ -458,6 +458,233 @@ class TestConfigureOvnExternalNetworking:
             may_exist=False,
         )
 
+    @pytest.mark.parametrize("provider_mapping", ["br-physnet1:physnet1 ", ""])
+    def test_preserves_microovn_bgp_interconnect(
+        self, mock_external_networking_deps, mock_ovs_cli, provider_mapping
+    ):
+        """MicroOVN's live provider mapping takes precedence after handoff."""
+        mock_ovs_cli.list_bridges.return_value = ["microovn-ic", "br-bgp"]
+        mock_ovs_cli.get_bridge_physnet_map.return_value = {
+            "microovn-ic": "physnet1",
+            "br-bgp": "br-bgp",
+        }
+        mock_ovs_cli.list_bridge_interfaces.side_effect = {
+            "microovn-ic": ["ic-port-a", "ic-port-b"],
+            "br-bgp": ["ens8"],
+        }.__getitem__
+        mocks = mock_external_networking_deps
+        mocks["get_machine_id"].return_value = "test-machine-id"
+
+        configure_ovn_external_networking(
+            bridge=None,
+            physnet="physnet1",
+            interface="",
+            bridge_mapping=f"{provider_mapping}br-bgp:br-bgp:ens8:existing",
+            enable_chassis_as_gw=True,
+            external_bridge_address=IPVANYNETWORK_UNSET,
+            ovs_cli=mock_ovs_cli,
+        )
+
+        mock_ovs_cli.add_bridge.assert_not_called()
+        mock_ovs_cli.del_bridge.assert_not_called()
+        mocks["ensure_single_nic_on_bridge"].assert_not_called()
+        mocks["del_external_nics_from_bridge"].assert_not_called()
+        mocks["del_interface_from_bridge"].assert_not_called()
+        mocks["wait_for_interface"].assert_called_once_with("br-bgp")
+        mock_ovs_cli.set.assert_any_call(
+            "open",
+            ".",
+            "external_ids",
+            {"ovn-bridge-mappings": "br-bgp:br-bgp,physnet1:microovn-ic"},
+        )
+
+    @pytest.mark.parametrize(
+        ("old_bridge", "old_ports", "owned"),
+        [
+            ("br-physnet1", "", True),
+            ("ovs-provider", "", True),
+            ("br-physnet1", "patch-to-provider", True),
+            ("ovs-provider", "", False),
+        ],
+    )
+    def test_collapses_duplicate_microovn_handoff(
+        self, mock_external_networking_deps, mock_ovs_cli, old_bridge, old_ports, owned
+    ):
+        """MicroOVN wins regardless of bridge order, with existing cleanup guards."""
+        mock_ovs_cli.list_bridges.return_value = sorted(
+            [old_bridge, "microovn-ic", "br-bgp"]
+        )
+        mock_ovs_cli.get_bridge_physnet_map.return_value = {
+            old_bridge: "physnet1",
+            "microovn-ic": "physnet1",
+            "br-bgp": "br-bgp",
+        }
+        mock_ovs_cli.list_bridge_interfaces.side_effect = {
+            old_bridge: [],
+            "microovn-ic": [],
+            "br-bgp": ["ens8"],
+        }.__getitem__
+        mock_ovs_cli.list_table.return_value = {
+            "external_ids": {"microstack-function": "ext-bridge"} if owned else {}
+        }
+        mock_ovs_cli.vsctl.return_value = old_ports
+        mock_external_networking_deps["get_machine_id"].return_value = "test-machine-id"
+
+        configure_ovn_external_networking(
+            bridge=None,
+            physnet="physnet1",
+            interface="",
+            bridge_mapping=f"{old_bridge}:physnet1 br-bgp:br-bgp:ens8:existing",
+            enable_chassis_as_gw=True,
+            external_bridge_address=IPVANYNETWORK_UNSET,
+            ovs_cli=mock_ovs_cli,
+        )
+
+        if owned and not old_ports:
+            mock_ovs_cli.del_bridge.assert_called_once_with(old_bridge)
+        else:
+            mock_ovs_cli.del_bridge.assert_not_called()
+        mock_ovs_cli.add_bridge.assert_not_called()
+        mock_external_networking_deps[
+            "del_external_nics_from_bridge"
+        ].assert_not_called()
+        mock_ovs_cli.set.assert_any_call(
+            "open",
+            ".",
+            "external_ids",
+            {"ovn-bridge-mappings": "br-bgp:br-bgp,physnet1:microovn-ic"},
+        )
+
+    def test_setup_bridge_warns_when_microovn_owns_the_provider_mapping(
+        self, mock_external_networking_deps, mock_ovs_cli, caplog
+    ):
+        """A replayed provider mapping warns and retains the MicroOVN handoff."""
+        mock_external_networking_deps["get_machine_id"].return_value = "test-machine-id"
+        mock_ovs_cli.list_bridges.return_value = ["microovn-ic", "br-ex"]
+        mock_ovs_cli.get_bridge_physnet_map.return_value = {
+            "microovn-ic": "physnet1",
+            "br-ex": "physnet2",
+        }
+        mock_ovs_cli.list_bridge_interfaces.side_effect = {
+            "microovn-ic": ["ic-patch"],
+            "br-ex": [],
+        }.__getitem__
+        config = {
+            "network.bridge": None,
+            "network.physnet": "physnet1",
+            "network.interface": "",
+            "network.bridge-mapping": "br-replacement:physnet1 br-ex:physnet2",
+            "network.enable-chassis-as-gw": True,
+            "network.external-bridge-address": IPVANYNETWORK_UNSET,
+        }
+
+        with (
+            patch.object(setup_bridge, "is_connected", return_value=True),
+            patch.object(setup_bridge, "config_get", return_value=config.__getitem__),
+            patch.object(setup_bridge, "ovs_switch_socket"),
+            patch.object(setup_bridge, "OVSCli", return_value=mock_ovs_cli),
+        ):
+            result = CliRunner().invoke(setup_bridge.setup_bridge, obj=MagicMock())
+
+        assert result.exit_code == 0
+        assert "Keeping MicroOVN-managed mapping physnet1:microovn-ic" in caplog.text
+        assert "configured mapping physnet1:br-replacement" in caplog.text
+        assert "requires a separate cutover" in caplog.text
+        mock_ovs_cli.add_bridge.assert_not_called()
+        mock_ovs_cli.del_bridge.assert_not_called()
+        mock_external_networking_deps["del_interface_from_bridge"].assert_not_called()
+        mock_ovs_cli.set.assert_any_call(
+            "open",
+            ".",
+            "external_ids",
+            {"ovn-bridge-mappings": "physnet2:br-ex,physnet1:microovn-ic"},
+        )
+
+    @pytest.mark.parametrize("configured", [True, False])
+    @pytest.mark.parametrize("live_mac", ["physnet1:02:00:00:00:00:01", ""])
+    def test_chassis_mac_reconciliation_respects_the_microovn_handoff(
+        self, mock_external_networking_deps, mock_ovs_cli, configured, live_mac
+    ):
+        """Keep live interconnect MAC entries and generate only configured MACs."""
+        machine_id = "test-machine-id"
+        mock_external_networking_deps["get_machine_id"].return_value = machine_id
+        mock_ovs_cli.list_bridges.return_value = ["microovn-ic", "br-ex"]
+        mock_ovs_cli.get_bridge_physnet_map.return_value = {
+            "microovn-ic": "physnet1",
+            "br-ex": "physnet2",
+        }
+        mock_ovs_cli.list_bridge_interfaces.side_effect = {
+            "microovn-ic": ["ic-patch"],
+            "br-ex": [],
+        }.__getitem__
+        mock_ovs_cli.vsctl.return_value = f'"retired:02:00:00:00:00:02,{live_mac}"'
+        configured_mappings = "br-ex:physnet2"
+        if configured:
+            configured_mappings += " br-legacy:physnet1"
+
+        configure_ovn_external_networking(
+            bridge=None,
+            physnet="physnet1",
+            interface="",
+            bridge_mapping=configured_mappings,
+            enable_chassis_as_gw=True,
+            external_bridge_address=IPVANYNETWORK_UNSET,
+            ovs_cli=mock_ovs_cli,
+        )
+
+        expected = [
+            BridgeMapping("br-ex", "physnet2", None).physnet_mac_pair(machine_id)
+        ]
+        if live_mac:
+            expected.append(live_mac)
+        elif configured:
+            expected.append(
+                BridgeMapping("br-legacy", "physnet1", None).physnet_mac_pair(
+                    machine_id
+                )
+            )
+        mock_ovs_cli.set.assert_any_call(
+            "open",
+            ".",
+            "external_ids",
+            {"ovn-chassis-mac-mappings": ",".join(expected)},
+        )
+
+    def test_rejects_configuring_microovn_interconnect(self, mock_ovs_cli):
+        with pytest.raises(ValueError, match="microovn-ic is managed by MicroOVN"):
+            configure_ovn_external_networking(
+                None,
+                "physnet1",
+                "",
+                "microovn-ic:physnet1",
+                True,
+                IPVANYNETWORK_UNSET,
+                mock_ovs_cli,
+            )
+        mock_ovs_cli.set.assert_not_called()
+
+    def test_does_not_configure_local_address_on_microovn_interconnect(
+        self, mock_external_networking_deps, mock_ovs_cli
+    ):
+        mock_ovs_cli.list_bridges.return_value = ["microovn-ic"]
+        mock_ovs_cli.get_bridge_physnet_map.return_value = {"microovn-ic": "physnet1"}
+
+        configure_ovn_external_networking(
+            None,
+            "physnet1",
+            "",
+            "br-physnet1:physnet1",
+            True,
+            "192.0.2.1/24",
+            mock_ovs_cli,
+        )
+
+        mock_external_networking_deps["add_ip_to_interface"].assert_not_called()
+        mock_external_networking_deps[
+            "add_iptable_postrouting_rule"
+        ].assert_not_called()
+        mock_ovs_cli.set.assert_not_called()
+
     def test_adopt_existing_unmapped_bridge(
         self,
         mock_external_networking_deps,

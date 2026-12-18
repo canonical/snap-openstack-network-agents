@@ -54,6 +54,16 @@ OVS bridge has `bond1` attached. Separate multiple expected uplinks with
 commas. Use `br-data:physnet1::existing` to require only the bridge. The
 bridge must already exist. The snap leaves its settings and ports in place
 and does not delete an operator-owned bridge when its mapping is removed.
+When MicroOVN moves a BGP provider physnet to `microovn-ic`, both the
+configure hook and `setup-bridge` keep that live mapping and leave the
+interconnect bridge and ports to MicroOVN. If the configured mapping points
+to another bridge, the snap logs a warning and continues using `microovn-ic`
+so reconciliation can finish after the handoff. If both mappings are still
+present, the snap removes a superseded bridge only when it owns the bridge
+and no ports remain. A bridge whose mapping was already removed by MicroOVN
+stays in OVS. For an interconnect physnet, an existing chassis MAC entry
+takes precedence. When the entry is missing, the snap generates one only
+if the physnet is also listed in the snap's provider configuration.
 
 ### Removing a legacy provider bridge
 
@@ -109,19 +119,24 @@ openstack-network-agents show-bridge-setup
 ### Moving a physnet to a different bridge
 
 Check the effective OVS mapping with `openstack-network-agents
-show-bridge-setup` before editing the snap settings. If any physnet in a
-request is already mapped to a different bridge, the snap keeps the entire
-live provider configuration. `setup-bridge` reports the current and requested
-bridges and exits with an error. The configure hook logs the refusal and
-continues so that stale settings do not block a refresh.
+show-bridge-setup` before editing the snap settings. For snap-managed provider
+mappings, if a physnet in a request is already mapped to a different bridge,
+the snap keeps the entire live provider configuration. `setup-bridge` reports
+the current and requested bridges and exits with an error. The configure hook
+logs the refusal and continues so that stale settings do not block a refresh.
 
-To apply unrelated changes, submit them with the current bridge and uplink
-configuration for the existing physnet. Schedule the bridge move as a
-separate cutover with whoever manages the host networking and OVS. Prepare the
-target bridge and uplinks, coordinate the datapath and OVS mapping change,
-then apply the matching snap settings and verify the live mapping and
-connectivity. Clearing all provider settings skips provider reconciliation
-and leaves the live mapping in place.
+For a physnet mapped to `microovn-ic`, the MicroOVN handoff rule applies. The
+snap warns about the conflicting mapping, keeps the live interconnect, and
+reconciles the remaining settings. Move a MicroOVN-managed physnet through a
+separate cutover coordinated with MicroOVN.
+
+After a refusal for a snap-managed physnet, apply unrelated changes using
+the current bridge and uplink configuration for that physnet. Schedule the
+bridge move as a separate cutover with whoever manages the host networking
+and OVS. Prepare the target bridge and uplinks, coordinate the datapath and
+OVS mapping change, then apply the matching snap settings and verify the live
+mapping and connectivity. Clearing all provider settings skips provider
+reconciliation and leaves the live mapping in place.
 
 ## Development
 

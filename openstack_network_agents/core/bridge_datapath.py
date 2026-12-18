@@ -838,7 +838,10 @@ def resolve_bridge_mappings(
 
 
 def resolve_ovs_changes(
-    previous_mapping: list[BridgeMapping], new_mapping: list[BridgeMapping]
+    previous_mapping: list[BridgeMapping],
+    new_mapping: list[BridgeMapping],
+    *,
+    authoritative_bridges: dict[str, str] | None = None,
 ) -> BridgeResolutionStatus:
     """This function outputs a structured status of changes between 2 mappings.
 
@@ -852,6 +855,8 @@ def resolve_ovs_changes(
 
     A requested remap suppresses all other provider changes, since another
     mapping could move an uplink away from the current bridge.
+    An authoritative bridge for a physnet takes precedence over duplicate
+    live mappings. Bridges superseded by it remain eligible for cleanup.
     """
     status: BridgeResolutionStatus = {
         "bridge_remaps": {},
@@ -863,6 +868,8 @@ def resolve_ovs_changes(
     # Build physnet-to-bridge mappings for both old and new configs
     prev_physnet_map: dict[str, str] = {m.physnet: m.bridge for m in previous_mapping}
     new_physnet_map: dict[str, str] = {m.physnet: m.bridge for m in new_mapping}
+    authoritative_bridges = authoritative_bridges or {}
+    prev_physnet_map.update(authoritative_bridges)
 
     for physnet in sorted(prev_physnet_map.keys() & new_physnet_map.keys()):
         current = prev_physnet_map[physnet]
@@ -889,6 +896,11 @@ def resolve_ovs_changes(
 
     # Detect removed bridges (existed before, physnet no longer exists)
     prev_bridges = set(prev_physnet_map.values())
+    prev_bridges.update(
+        mapping.bridge
+        for mapping in previous_mapping
+        if mapping.physnet in authoritative_bridges
+    )
     new_bridges = set(new_physnet_map.values())
 
     removed_bridges = prev_bridges - new_bridges
